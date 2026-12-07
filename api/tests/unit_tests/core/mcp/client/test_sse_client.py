@@ -3,6 +3,9 @@ import json
 import queue
 import threading
 import time
+from collections.abc import Callable, Generator
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import timedelta
 from unittest.mock import patch
 
 import httpx
@@ -11,8 +14,9 @@ from httpx_sse import EventSource, ServerSentEvent
 from sseclient import SSEClient
 
 from core.mcp import types
-from core.mcp.client.sse_client import sse_client
+from core.mcp.client.sse_client import SSETransport, sse_client
 from core.mcp.error import MCPAuthError, MCPConnectionError
+from core.mcp.session.client_session import ClientSession
 
 SSE_ENDPOINT = "event: endpoint\ndata: /messages/?session_id=test-123\n\n"
 
@@ -220,9 +224,15 @@ def test_sse_client_queue_cleanup(install_sse_response, monkeypatch: pytest.Monk
     writer_finished = threading.Event()
     original_writer = SSETransport.post_writer
 
-    def post_writer(self: SSETransport, client: httpx.Client, endpoint: str, messages: queue.Queue) -> None:
+    def post_writer(
+        self: SSETransport,
+        client: httpx.Client,
+        endpoint: str,
+        messages: queue.Queue,
+        read_queue: queue.Queue | None = None,
+    ) -> None:
         try:
-            original_writer(self, client, endpoint, messages)
+            original_writer(self, client, endpoint, messages, read_queue)
         finally:
             writer_finished.set()
 
@@ -747,3 +757,236 @@ class TestReadMessages:
         assert len(results) == 2
         assert hasattr(results[0], "message")
         assert isinstance(results[1], Exception)
+
+
+POST_ENDPOINT = "http://test.example/messages/?session_id=test-123"
+
+
+def _ping_request(request_id: int) -> types.SessionMessage:
+    return types.SessionMessage(
+        types.JSONRPCMessage(root=types.JSONRPCRequest(jsonrpc="2.0", id=request_id, method="ping"))
+    )
+
+
+def _raise(exc: Exception) -> Callable[[httpx.Request], httpx.Response]:
+    """Build an httpx.MockTransport handler that fails every request with `exc`."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        raise exc
+
+    return handle
+
+
+@contextlib.contextmanager
+def live_sse_session(
+    post_response: httpx.Response | Exception,
+) -> Generator[tuple[ClientSession, list[httpx.Request], Future[None], queue.Queue, queue.Queue]]:
+    """Wire the real SSETransport writer to a real ClientSession.
+
+    The receive stream is never given a response or an EOF, which models a live SSE
+    connection whose POST endpoint fails: the server keeps the event stream open, so
+    only the write side can report the failure.
+
+    Yields:
+        The session, the recorded POST requests, the writer future, and both queues.
+    """
+    read_queue: queue.Queue = queue.Queue()
+    write_queue: queue.Queue = queue.Queue()
+    posts: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        posts.append(request)
+        if isinstance(post_response, Exception):
+            raise post_response
+        return post_response
+
+    transport = SSETransport("http://test.example/sse")
+    executor = ThreadPoolExecutor(max_workers=2)
+    try:
+        with (
+            httpx.Client(transport=httpx.MockTransport(handle)) as client,
+            # A short read timeout keeps the request-polling loop fast without changing
+            # the behavior under test: it polls, it never observes a response.
+            ClientSession(read_queue, write_queue, read_timeout_seconds=timedelta(milliseconds=50)) as session,
+        ):
+            writer = executor.submit(transport.post_writer, client, POST_ENDPOINT, write_queue, read_queue)
+            try:
+                yield session, posts, writer, read_queue, write_queue
+            finally:
+                # Release anything still waiting, so a failing assertion can never leave
+                # a request pending and deadlock the shutdown below.
+                release_pending_requests(session)
+    finally:
+        executor.shutdown(wait=False)
+
+
+def release_pending_requests(session: ClientSession) -> None:
+    """Unblock every `send_request` still waiting on this session."""
+    for response_queue in list(session._response_streams.values()):
+        response_queue.put(None)
+
+
+class TestPostWriterFailurePropagation:
+    """A failed POST must fail the waiting request instead of leaving it pending.
+
+    Regression coverage for langgenius/dify#47962.
+    """
+
+    @pytest.mark.timeout(10)
+    def test_http_500_fails_waiting_ping(self):
+        with live_sse_session(httpx.Response(500, text="simulated server failure")) as (
+            session,
+            posts,
+            writer,
+            _read_queue,
+            _write_queue,
+        ):
+            with pytest.raises(MCPConnectionError) as exc_info:
+                session.send_ping()
+            writer.result(timeout=5)
+
+        assert not isinstance(exc_info.value, MCPAuthError)
+        assert exc_info.value.args[0].code == 500
+        assert len(posts) == 1
+
+    @pytest.mark.timeout(10)
+    def test_http_401_fails_waiting_ping_with_auth_error(self):
+        response = httpx.Response(
+            401,
+            headers={"WWW-Authenticate": 'Bearer resource_metadata="https://auth.example/mcp", scope="mcp.read"'},
+            text="unauthorized",
+        )
+        with live_sse_session(response) as (session, posts, writer, _read_queue, _write_queue):
+            with pytest.raises(MCPAuthError) as exc_info:
+                session.send_ping()
+            writer.result(timeout=5)
+
+        # The response object survives the trip, so OAuth hints stay available.
+        assert exc_info.value.resource_metadata_url == "https://auth.example/mcp"
+        assert exc_info.value.scope_hint == "mcp.read"
+        assert len(posts) == 1
+
+    @pytest.mark.parametrize(
+        "transport_error",
+        [
+            httpx.ConnectError("[Errno 111] Connection refused"),
+            httpx.ReadTimeout("timed out"),
+            httpx.ReadError("connection reset"),
+        ],
+        ids=["connect_error", "read_timeout", "read_error"],
+    )
+    @pytest.mark.timeout(10)
+    def test_transport_error_fails_waiting_ping(self, transport_error: httpx.RequestError):
+        with live_sse_session(transport_error) as (session, posts, writer, _read_queue, _write_queue):
+            with pytest.raises(MCPConnectionError) as exc_info:
+                session.send_ping()
+            writer.result(timeout=5)
+
+        assert not isinstance(exc_info.value, MCPAuthError)
+        assert "Failed to send request" in exc_info.value.args[0].message
+        assert str(transport_error) in exc_info.value.args[0].message
+        assert len(posts) == 1
+
+    @pytest.mark.timeout(10)
+    def test_issue_47962_reproduction(self):
+        """Reproduce the report: the writer exits, the ping must not keep waiting."""
+        read_queue: queue.Queue = queue.Queue()
+        write_queue: queue.Queue = queue.Queue()
+        posts: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            posts.append(request)
+            return httpx.Response(500, text="simulated server failure")
+
+        transport = SSETransport("http://test.example/sse")
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            with ClientSession(read_queue, write_queue, read_timeout_seconds=timedelta(seconds=0.05)) as session:
+                workers = ThreadPoolExecutor(max_workers=2)
+                try:
+                    call = workers.submit(session.send_ping)
+                    writer = workers.submit(transport.post_writer, client, POST_ENDPOINT, write_queue, read_queue)
+
+                    # The writer reports the failure and stops, exactly as in the report.
+                    writer.result(timeout=5)
+                    with pytest.raises(MCPConnectionError):
+                        # Bounded: a regression must fail the test, never hang it.
+                        call.result(timeout=2)
+                finally:
+                    release_pending_requests(session)
+                    workers.shutdown(wait=False)
+
+        assert len(posts) == 1
+        # The failure was delivered on the receive side; the write queue only carries
+        # shutdown sentinels. The bug left the HTTPStatusError there instead, where no
+        # session ever reads it.
+        leftover: list[object] = []
+        while not write_queue.empty():
+            leftover.append(write_queue.get_nowait())
+        assert leftover
+        assert all(item is None for item in leftover)
+
+    def test_failed_request_write_reports_the_failed_request_id(self):
+        """The reported id is the one that failed, so the session blames the right call."""
+        read_queue: queue.Queue = queue.Queue()
+        write_queue: queue.Queue = queue.Queue()
+        write_queue.put(_ping_request(7))
+        write_queue.put(None)
+
+        with httpx.Client(transport=httpx.MockTransport(_raise(httpx.ConnectError("refused")))) as client:
+            SSETransport("http://test.example/sse").post_writer(client, POST_ENDPOINT, write_queue, read_queue)
+
+        reported = read_queue.get_nowait()
+        assert isinstance(reported, types.WriteError)
+        assert reported.request_id == 7
+        assert read_queue.empty()
+
+    def test_failed_notification_write_reports_without_request_id(self):
+        """A notification has no waiting request, so no request id is reported."""
+        read_queue: queue.Queue = queue.Queue()
+        write_queue: queue.Queue = queue.Queue()
+        write_queue.put(
+            types.SessionMessage(
+                types.JSONRPCMessage.model_validate_json('{"jsonrpc": "2.0", "method": "notifications/initialized"}')
+            )
+        )
+        write_queue.put(None)
+
+        with httpx.Client(transport=httpx.MockTransport(_raise(httpx.ConnectError("refused")))) as client:
+            SSETransport("http://test.example/sse").post_writer(client, POST_ENDPOINT, write_queue, read_queue)
+
+        reported = read_queue.get_nowait()
+        assert isinstance(reported, types.WriteError)
+        assert reported.request_id is None
+
+    def test_connect_starts_the_writer_with_the_read_queue(self, monkeypatch: pytest.MonkeyPatch):
+        """connect() must wire the read queue, otherwise failures never reach the session."""
+        transport = SSETransport("http://test.example/sse")
+        received: list[object] = []
+
+        def post_writer(
+            client: httpx.Client,
+            endpoint_url: str,
+            write_queue: queue.Queue,
+            read_queue: queue.Queue | None = None,
+        ) -> None:
+            received.extend([endpoint_url, read_queue])
+
+        monkeypatch.setattr(transport, "post_writer", post_writer)
+        event_source = EventSource(
+            httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=iter([b"event: endpoint\ndata: /messages/?session_id=test-123\n\n"]),
+            )
+        )
+
+        with httpx.Client(transport=httpx.MockTransport(lambda _request: httpx.Response(200))) as client:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                read_queue, _write_queue = transport.connect(executor, client, event_source)
+                for _ in range(100):
+                    if received:
+                        break
+                    time.sleep(0.02)
+
+        assert received[0] == POST_ENDPOINT
+        assert received[1] is read_queue

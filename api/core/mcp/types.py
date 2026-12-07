@@ -1302,6 +1302,20 @@ class SessionMessage:
     metadata: MessageMetadata | None = None
 
 
+@dataclass(frozen=True)
+class WriteError:
+    """A transport write failure, attributed to the message that could not be sent.
+
+    Transports report failed writes on the receive stream, because the message never
+    reached the server and no response can arrive. ``request_id`` lets the session fail
+    the exact ``send_request`` call that is waiting, instead of leaving it pending; it is
+    ``None`` for notifications and other messages that have no waiting caller.
+    """
+
+    exc: Exception
+    request_id: RequestId | None = None
+
+
 class OAuthClientMetadata(BaseModel):
     client_name: str
     redirect_uris: list[str]

@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from core.mcp.error import MCPAuthError, MCPConnectionError
 from core.mcp.types import (
+    INTERNAL_ERROR,
     CancelledNotification,
     ClientNotification,
     ClientRequest,
@@ -29,6 +30,7 @@ from core.mcp.types import (
     ServerRequest,
     ServerResult,
     SessionMessage,
+    WriteError,
 )
 
 logger = logging.getLogger(__name__)
@@ -306,6 +308,35 @@ class BaseSession[
             session_message = SessionMessage(message=JSONRPCMessage(jsonrpc_response))
             self._write_stream.put(session_message)
 
+    def _handle_write_error(self, error: WriteError):
+        """Route a transport write failure to the request that is waiting for it.
+
+        A message that never reached the server cannot be answered, so the waiting
+        `send_request` must be released with an error instead of polling the receive
+        stream until the connection ends. The failure is matched by the id of the
+        message that failed, so concurrent in-flight requests are not blamed.
+        """
+        request_id = error.request_id
+        response_queue = self._response_streams.get(request_id) if request_id is not None else None
+        if request_id is None or response_queue is None:
+            # Nothing is waiting for this message (e.g. a notification), so keep the
+            # pre-existing behavior of handing the failure to the incoming handler.
+            self._handle_incoming(error.exc)
+            return
+
+        match error.exc:
+            case HTTPStatusError():
+                # Preserve the response object so callers can read 401 auth challenges.
+                response_queue.put(error.exc)
+            case _:
+                response_queue.put(
+                    JSONRPCError(
+                        jsonrpc="2.0",
+                        id=request_id,
+                        error=ErrorData(code=INTERNAL_ERROR, message=f"Failed to send request: {error.exc}"),
+                    )
+                )
+
     def _receive_loop(self):
         """
         Main message processing loop.
@@ -318,7 +349,12 @@ class BaseSession[
                 if message is None:
                     break
                 match message:
+                    case WriteError():
+                        self._handle_write_error(message)
                     case HTTPStatusError():
+                        # Legacy heuristic for transports that report a bare HTTPStatusError
+                        # without an id (streamable HTTP). SSE reports WriteError instead,
+                        # which names the request that actually failed to send.
                         response_queue = self._response_streams.get(self._request_id - 1)
                         if response_queue is not None:
                             # For 401 errors, pass the HTTPStatusError directly to preserve response object

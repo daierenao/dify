@@ -12,7 +12,7 @@ from sseclient import SSEClient
 
 from core.mcp import types
 from core.mcp.error import MCPAuthError, MCPConnectionError
-from core.mcp.types import SessionMessage
+from core.mcp.types import RequestId, SessionMessage, WriteError
 from core.mcp.utils import create_ssrf_proxy_mcp_http_client, ssrf_proxy_sse_connect
 
 logger = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ class _StatusError:
 
 
 # Type aliases for better readability
-type ReadQueue = queue.Queue[SessionMessage | Exception | None]
+type ReadQueue = queue.Queue[SessionMessage | WriteError | Exception | None]
 type WriteQueue = queue.Queue[SessionMessage | Exception | None]
 type StatusQueue = queue.Queue[_StatusReady | _StatusError]
 
@@ -164,14 +164,36 @@ class SSETransport:
         response.raise_for_status()
         logger.debug("Client message sent successfully: %s", response.status_code)
 
-    def post_writer(self, client: httpx.Client, endpoint_url: str, write_queue: WriteQueue):
+    @staticmethod
+    def _request_id_of(message: SessionMessage | Exception | None) -> RequestId | None:
+        """Return the JSON-RPC request id of a failed message, if it has one."""
+        if not isinstance(message, SessionMessage):
+            return None
+        root = message.message.root
+        return root.id if isinstance(root, types.JSONRPCRequest) else None
+
+    def post_writer(
+        self,
+        client: httpx.Client,
+        endpoint_url: str,
+        write_queue: WriteQueue,
+        read_queue: ReadQueue | None = None,
+    ):
         """Handle writing messages to the server.
+
+        A message that cannot be written never reaches the server, so no response can
+        ever arrive for it. The failure is therefore reported on ``read_queue`` - the
+        queue the session reads - so the waiting request fails instead of polling a live
+        SSE stream forever. ``read_queue`` is optional only to keep the original
+        single-queue contract for direct callers.
 
         Args:
             client: HTTP client to use.
             endpoint_url: The endpoint URL to send messages to.
             write_queue: Queue to read messages from.
+            read_queue: Queue to report write failures on; defaults to ``write_queue``.
         """
+        message: SessionMessage | Exception | None = None
         try:
             while True:
                 try:
@@ -187,10 +209,18 @@ class SSETransport:
                 except queue.Empty:
                     continue
         except httpx.ReadError as exc:
-            logger.debug("Post writer shutting down normally: %s", exc)
+            # The message in flight can never be answered because the connection is gone.
+            # Direct single-queue callers keep the silent-shutdown contract; a session-
+            # attached writer reports the failure so the waiting request does not hang.
+            logger.debug("Post writer shutting down after read error: %s", exc)
+            if read_queue is not None:
+                read_queue.put(WriteError(exc=exc, request_id=self._request_id_of(message)))
         except Exception as exc:
             logger.exception("Error writing messages")
-            write_queue.put(exc)
+            if read_queue is None:
+                write_queue.put(exc)
+            else:
+                read_queue.put(WriteError(exc=exc, request_id=self._request_id_of(message)))
         finally:
             write_queue.put(None)
 
@@ -249,8 +279,9 @@ class SSETransport:
         endpoint_url = self._wait_for_endpoint(status_queue)
         self.endpoint_url = endpoint_url
 
-        # Start post writer thread
-        executor.submit(self.post_writer, client, endpoint_url, write_queue)
+        # Start post writer thread. It reports failed writes on the read queue so the
+        # session can fail the affected request instead of waiting for a response.
+        executor.submit(self.post_writer, client, endpoint_url, write_queue, read_queue)
 
         return read_queue, write_queue
 

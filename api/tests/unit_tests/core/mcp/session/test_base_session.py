@@ -1,12 +1,14 @@
 import contextlib
 import logging
 import queue
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
 from typing import Never, override
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from httpx import HTTPStatusError, Request, Response
 from pydantic import BaseModel, ConfigDict, RootModel
@@ -14,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, RootModel
 from core.mcp.error import MCPAuthError, MCPConnectionError
 from core.mcp.session.base_session import BaseSession, RequestResponder
 from core.mcp.types import (
+    INTERNAL_ERROR,
     CancelledNotification,
     ClientNotification,
     ClientRequest,
@@ -28,6 +31,7 @@ from core.mcp.types import (
     RequestParams,
     ServerMessageMetadata,
     SessionMessage,
+    WriteError,
 )
 from core.mcp.types import (
     Request as MCPRequest,
@@ -85,7 +89,7 @@ class MockSession(BaseSession[MockRequest, MockNotification, MockResult, Receive
         self.handled_incoming.append(req)
 
 
-ReadStream = queue.Queue[SessionMessage | Exception]
+ReadStream = queue.Queue[SessionMessage | WriteError | Exception]
 WriteStream = queue.Queue[SessionMessage]
 Streams = tuple[ReadStream, WriteStream]
 
@@ -642,3 +646,108 @@ def test_send_request_session_timeout_retry_6(streams: Streams) -> None:
     with patch.object(session, "check_receiver_status", side_effect=[None, RuntimeError("timeout_broken")]):
         with pytest.raises(RuntimeError, match="timeout_broken"):
             session.send_request(request, MockResult)
+
+
+@pytest.mark.timeout(10)
+def test_receive_loop_write_error_targets_the_failed_request(streams: Streams) -> None:
+    """A write failure must reach the request that failed to send, not the newest one."""
+    read_stream, write_stream = streams
+    session = MockSession(read_stream, write_stream, ReceiveRequest, ReceiveNotification)
+
+    with session:
+        first_response_queue: queue.Queue = queue.Queue()
+        newest_response_queue: queue.Queue = queue.Queue()
+        session._request_id = 2
+        session._response_streams[0] = first_response_queue
+        session._response_streams[1] = newest_response_queue
+
+        response = Response(status_code=401, request=Request("POST", "http://test"))
+        error = HTTPStatusError("Unauthorized", request=response.request, response=response)
+        read_stream.put(WriteError(exc=error, request_id=0))
+
+        assert first_response_queue.get(timeout=2) is error
+        assert newest_response_queue.empty()
+
+
+@pytest.mark.timeout(10)
+def test_receive_loop_write_error_transport_failure(streams: Streams) -> None:
+    """A transport failure has no HTTP status, so it becomes an internal JSON-RPC error."""
+    read_stream, write_stream = streams
+    session = MockSession(read_stream, write_stream, ReceiveRequest, ReceiveNotification)
+
+    with session:
+        response_queue: queue.Queue = queue.Queue()
+        session._request_id = 1
+        session._response_streams[0] = response_queue
+
+        read_stream.put(WriteError(exc=httpx.ConnectError("Connection refused"), request_id=0))
+
+        received = response_queue.get(timeout=2)
+        assert isinstance(received, JSONRPCError)
+        assert received.id == 0
+        assert received.error.code == INTERNAL_ERROR
+        assert "Connection refused" in received.error.message
+
+
+@pytest.mark.timeout(10)
+def test_receive_loop_write_error_unknown_request_id(streams: Streams) -> None:
+    """A failure for a request nobody waits for is handed to the incoming handler."""
+    read_stream, write_stream = streams
+    session = MockSession(read_stream, write_stream, ReceiveRequest, ReceiveNotification)
+
+    with session:
+        read_stream.put(WriteError(exc=RuntimeError("no waiter"), request_id=99))
+
+        for _ in range(30):
+            if session.handled_incoming:
+                break
+            time.sleep(0.1)
+
+    assert any(isinstance(x, RuntimeError) and str(x) == "no waiter" for x in session.handled_incoming)
+
+
+@pytest.mark.timeout(10)
+def test_receive_loop_write_error_without_request_id(streams: Streams) -> None:
+    """Notifications have no waiting request, so their failure is only reported."""
+    read_stream, write_stream = streams
+    session = MockSession(read_stream, write_stream, ReceiveRequest, ReceiveNotification)
+
+    with session:
+        read_stream.put(WriteError(exc=RuntimeError("notification failed")))
+
+        for _ in range(30):
+            if session.handled_incoming:
+                break
+            time.sleep(0.1)
+
+    assert any(isinstance(x, RuntimeError) and str(x) == "notification failed" for x in session.handled_incoming)
+
+
+@pytest.mark.timeout(5)
+def test_send_request_fails_on_write_error(streams: Streams) -> None:
+    """The waiting request must fail instead of polling the receive stream forever."""
+    read_stream, write_stream = streams
+    session = MockSession(
+        read_stream, write_stream, ReceiveRequest, ReceiveNotification, read_timeout_seconds=timedelta(seconds=0.05)
+    )
+    request = MockRequest(method="test", params=MockRequestParams(name="world"))
+
+    def fail_write() -> None:
+        try:
+            msg = write_stream.get(timeout=2)
+            root = msg.message.root
+            assert isinstance(root, JSONRPCRequest)
+            response = Response(status_code=500, request=Request("POST", "http://test"))
+            error = HTTPStatusError("Server Error", request=response.request, response=response)
+            read_stream.put(WriteError(exc=error, request_id=root.id))
+        except BaseException:
+            pass
+
+    t = threading.Thread(target=fail_write, daemon=True)
+    t.start()
+
+    with session:
+        with pytest.raises(MCPConnectionError) as exc:
+            session.send_request(request, MockResult)
+        assert exc.value.args[0].code == 500
+    t.join(timeout=1)
